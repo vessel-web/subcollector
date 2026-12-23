@@ -1,9 +1,11 @@
 import base64
 import json
 import os
+import random
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from queue import Queue
@@ -17,9 +19,10 @@ OUTPUT_DIR = "output"
 XRAY_BIN = "xray"
 MMDB_PATH = "Country.mmdb"
 NUM_WORKERS = 5
-TIMEOUT_SEC = 6
+TIMEOUT_SEC = 10
 MAX_CONFIGS_TO_CHECK = 300
 TEST_URL = "http://www.gstatic.com/generate_204"
+MAX_DEBUG_ERRORS = 10
 
 SUPPORTED_SCHEMES = ("vless://", "vmess://", "trojan://", "ss://")
 port_queue = Queue()
@@ -28,6 +31,17 @@ for p in range(30800, 30800 + NUM_WORKERS):
 
 geo_cache: dict[str, str] = {}
 geo_reader = geoip2.database.Reader(MMDB_PATH) if os.path.exists(MMDB_PATH) else None
+
+debug_lock = threading.Lock()
+debug_errors_printed = 0
+
+
+def log_debug_error(msg: str):
+    global debug_errors_printed
+    with debug_lock:
+        if debug_errors_printed < MAX_DEBUG_ERRORS:
+            print(f"[DEBUG] {msg}")
+            debug_errors_printed += 1
 
 
 def decode_base64_safe(data: str) -> str:
@@ -69,7 +83,7 @@ def fetch_sources() -> list[tuple[str, str]]:
     for url in urls:
         src_name = source_name_from_url(url)
         try:
-            resp = requests.get(url, timeout=12, headers={"User-Agent": "subcollector/2.0"})
+            resp = requests.get(url, timeout=12, headers={"User-Agent": "subcollector/2.1"})
             if resp.status_code != 200 or not resp.text.strip():
                 print(f"[SKIP] {src_name}: HTTP {resp.status_code}")
                 continue
@@ -131,14 +145,18 @@ def build_xray_outbound(link: str) -> tuple[dict | None, str]:
     try:
         if link.startswith("vmess://"):
             data = json.loads(decode_base64_safe(link[8:]))
-            host = str(data["add"])
+            host = str(data.get("add", "")).strip()
+            port = int(data.get("port", 0))
+            if not host or not port:
+                return None, ""
+
             out = {
                 "tag": "proxy",
                 "protocol": "vmess",
                 "settings": {
                     "vnext": [{
                         "address": host,
-                        "port": int(data["port"]),
+                        "port": port,
                         "users": [{
                             "id": data["id"],
                             "alterId": int(data.get("aid", 0)),
@@ -165,10 +183,13 @@ def build_xray_outbound(link: str) -> tuple[dict | None, str]:
         parsed = urlparse(link)
         params = parse_qs(parsed.query)
         get_p = lambda k, d="": params.get(k, [d])[0]
-        host = parsed.hostname or ""
+        host = (parsed.hostname or "").strip()
         port = parsed.port
 
         if link.startswith("vless://"):
+            if not host or not port:
+                return None, ""
+
             user = {
                 "id": unquote(parsed.username or ""),
                 "encryption": get_p("encryption", "none"),
@@ -184,6 +205,11 @@ def build_xray_outbound(link: str) -> tuple[dict | None, str]:
             }
             net = get_p("type", "tcp")
             sec = get_p("security", "none")
+
+            # Пропускаем reality без publicKey, чтобы xray не падал
+            if sec == "reality" and not get_p("pbk"):
+                return None, ""
+
             stream = {"network": net, "security": sec if sec in ("tls", "reality") else "none"}
 
             if sec == "tls":
@@ -206,10 +232,19 @@ def build_xray_outbound(link: str) -> tuple[dict | None, str]:
                 }
             elif net == "grpc":
                 stream["grpcSettings"] = {"serviceName": get_p("serviceName", "")}
+            elif net in ("xhttp", "splithttp"):
+                stream["network"] = "xhttp"
+                stream["xhttpSettings"] = {
+                    "path": unquote(get_p("path", "/")),
+                    "host": get_p("host", ""),
+                }
             out["streamSettings"] = stream
             return out, host
 
         if link.startswith("trojan://"):
+            if not host or not port:
+                return None, ""
+
             out = {
                 "tag": "proxy",
                 "protocol": "trojan",
@@ -281,7 +316,7 @@ def test_config(item: tuple[str, str]) -> tuple[str, int, str] | None:
 
     port = port_queue.get()
     config = {
-        "log": {"loglevel": "none"},
+        "log": {"loglevel": "error"},
         "inbounds": [{"port": port, "listen": "127.0.0.1", "protocol": "http"}],
         "outbounds": [outbound],
     }
@@ -295,10 +330,17 @@ def test_config(item: tuple[str, str]) -> tuple[str, int, str] | None:
 
         proc = subprocess.Popen(
             [XRAY_BIN, "run", "-c", tmp_path],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
         )
-        time.sleep(0.4)
+        time.sleep(0.8)
+
+        if proc.poll() is not None:
+            err = (proc.stderr.read() or proc.stdout.read() or "").strip().splitlines()
+            short_err = err[-1] if err else f"exit code {proc.returncode}"
+            log_debug_error(f"xray упал ({src_name}): {short_err[:120]}")
+            return None
 
         proxies = {"http": f"http://127.0.0.1:{port}", "https": f"http://127.0.0.1:{port}"}
         t0 = time.monotonic()
@@ -309,7 +351,8 @@ def test_config(item: tuple[str, str]) -> tuple[str, int, str] | None:
             country = detect_country(host)
             label = f"{country} | {src_name} | {ping_ms}ms"
             return (rename_config(link, label), ping_ms, label)
-    except Exception:
+    except Exception as e:
+        log_debug_error(f"прокси ошибка ({src_name}): {type(e).__name__}")
         return None
     finally:
         if proc:
@@ -332,9 +375,10 @@ def main():
     configs = fetch_sources()
     print(f"\nУникальных конфигов: {len(configs)}")
 
+    random.shuffle(configs)
     if len(configs) > MAX_CONFIGS_TO_CHECK:
         configs = configs[:MAX_CONFIGS_TO_CHECK]
-        print(f"Ограничено до {MAX_CONFIGS_TO_CHECK} проверок за запуск.")
+        print(f"Случайно выбрано для проверки: {MAX_CONFIGS_TO_CHECK}")
 
     alive = []
     with ThreadPoolExecutor(max_workers=NUM_WORKERS) as pool:
@@ -345,6 +389,12 @@ def main():
                 renamed_link, ping_ms, label = res
                 alive.append((ping_ms, renamed_link))
                 print(f"[ALIVE] {label}")
+
+    if not alive:
+        print("\n[WARN] Живых конфигов не найдено — старые файлы output/ не перезаписаны.")
+        if geo_reader:
+            geo_reader.close()
+        return
 
     alive.sort(key=lambda x: x[0])
     plain = "\n".join(link for _, link in alive)
