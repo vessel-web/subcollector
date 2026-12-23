@@ -1,6 +1,7 @@
 import base64
 import json
 import os
+import socket
 import subprocess
 import tempfile
 import time
@@ -8,11 +9,13 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from queue import Queue
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
+import geoip2.database
 import requests
 
 SOURCES_FILE = "freesources.txt"
 OUTPUT_DIR = "output"
 XRAY_BIN = "xray"
+MMDB_PATH = "Country.mmdb"
 NUM_WORKERS = 5
 TIMEOUT_SEC = 6
 MAX_CONFIGS_TO_CHECK = 300
@@ -24,6 +27,7 @@ for p in range(30800, 30800 + NUM_WORKERS):
     port_queue.put(p)
 
 geo_cache: dict[str, str] = {}
+geo_reader = geoip2.database.Reader(MMDB_PATH) if os.path.exists(MMDB_PATH) else None
 
 
 def decode_base64_safe(data: str) -> str:
@@ -44,11 +48,9 @@ def source_name_from_url(url: str) -> str:
     host = parsed.netloc.lower()
 
     if "githubusercontent.com" in host and len(parts) >= 2:
-        owner, repo = parts[0], parts[1]
-        return f"{owner}-{repo}"
+        return f"{parts[0]}-{parts[1]}"
     if "github.com" in host and len(parts) >= 2:
-        owner, repo = parts[0], parts[1].removesuffix(".git")
-        return f"{owner}-{repo}"
+        return f"{parts[0]}-{parts[1].removesuffix('.git')}"
 
     tail = parts[-1].rsplit(".", 1)[0] if parts else "sub"
     clean_host = host.replace("www.", "").split(".")[0] or "source"
@@ -92,8 +94,40 @@ def fetch_sources() -> list[tuple[str, str]]:
     return list(unique_configs.items())
 
 
+def resolve_ip(host: str) -> str:
+    host = host.strip("[]")
+    if not host:
+        return ""
+    try:
+        return socket.getaddrinfo(host, None, socket.AF_INET)[0][4][0]
+    except Exception:
+        try:
+            return socket.getaddrinfo(host, None, socket.AF_INET6)[0][4][0]
+        except Exception:
+            return ""
+
+
+def detect_country(server_host: str) -> str:
+    ip = resolve_ip(server_host)
+    if not ip:
+        return "XX"
+    if ip in geo_cache:
+        return geo_cache[ip]
+
+    country = "XX"
+    if geo_reader:
+        try:
+            resp = geo_reader.country(ip)
+            if resp.country.iso_code:
+                country = resp.country.iso_code.upper()
+        except Exception:
+            pass
+
+    geo_cache[ip] = country
+    return country
+
+
 def build_xray_outbound(link: str) -> tuple[dict | None, str]:
-    """Возвращает (outbound_xray, server_host) или (None, '')."""
     try:
         if link.startswith("vmess://"):
             data = json.loads(decode_base64_safe(link[8:]))
@@ -227,25 +261,6 @@ def build_xray_outbound(link: str) -> tuple[dict | None, str]:
     return None, ""
 
 
-def detect_country(proxies: dict, fallback_host: str) -> str:
-    key = fallback_host or "unknown"
-    if key in geo_cache:
-        return geo_cache[key]
-
-    country = "XX"
-    try:
-        r = requests.get("http://ip-api.com/json/?fields=countryCode", proxies=proxies, timeout=4)
-        if r.status_code == 200:
-            code = r.json().get("countryCode")
-            if code:
-                country = str(code).upper()
-    except Exception:
-        pass
-
-    geo_cache[key] = country
-    return country
-
-
 def rename_config(link: str, label: str) -> str:
     if link.startswith("vmess://"):
         try:
@@ -291,7 +306,7 @@ def test_config(item: tuple[str, str]) -> tuple[str, int, str] | None:
         ping_ms = int((time.monotonic() - t0) * 1000)
 
         if resp.status_code in (200, 204):
-            country = detect_country(proxies, host)
+            country = detect_country(host)
             label = f"{country} | {src_name} | {ping_ms}ms"
             return (rename_config(link, label), ping_ms, label)
     except Exception:
@@ -311,6 +326,9 @@ def test_config(item: tuple[str, str]) -> tuple[str, int, str] | None:
 
 def main():
     os.makedirs(OUTPUT_DIR, exist_ok=True)
+    if not geo_reader:
+        print(f"[WARN] Файл {MMDB_PATH} не найден — страны будут XX.")
+
     configs = fetch_sources()
     print(f"\nУникальных конфигов: {len(configs)}")
 
@@ -336,6 +354,9 @@ def main():
         f.write(plain)
     with open(os.path.join(OUTPUT_DIR, "sub_base64.txt"), "w", encoding="utf-8") as f:
         f.write(b64)
+
+    if geo_reader:
+        geo_reader.close()
 
     print(f"\nГотово. Рабочих конфигов: {len(alive)}")
 
