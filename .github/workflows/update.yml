@@ -1,4 +1,4 @@
-name: Update VPN Subscriptions
+name: Update VPN Subscriptions (Xray)
 
 on:
   schedule:
@@ -23,14 +23,13 @@ jobs:
       - name: Install Python dependencies
         run: pip install -r requirements.txt
 
-      - name: Download sing-box
+      - name: Download Xray-core
         run: |
-          SB_VERSION=$(curl -s https://api.github.com/repos/SagerNet/sing-box/releases/latest | grep -Po '"tag_name": "v\K[^"]*')
-          curl -sLo sing-box.tar.gz "https://github.com/SagerNet/sing-box/releases/download/v${SB_VERSION}/sing-box-${SB_VERSION}-linux-amd64.tar.gz"
-          tar -xzf sing-box.tar.gz
-          sudo mv sing-box-*/sing-box /usr/local/bin/sing-box
-          sudo chmod +x /usr/local/bin/sing-box
-          rm -rf sing-box*
+          curl -sLo xray.zip "https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip"
+          unzip -q xray.zip -d xray_bin
+          sudo mv xray_bin/xray /usr/local/bin/xray
+          sudo chmod +x /usr/local/bin/xray
+          rm -rf xray.zip xray_bin
 
       - name: Run subcollector
         run: python collector.py
@@ -40,4 +39,4 @@ jobs:
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
           git add output/
-          git diff --staged --quiet || (git commit -m "Update working configs [skip ci]" && git push)
+          git diff --staged --quiet || (git commit -m "Update Xray configs [skip ci]" && git push)
