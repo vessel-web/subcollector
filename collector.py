@@ -23,10 +23,22 @@ NUM_WORKERS = 5
 TIMEOUT_SEC = 6
 MAX_CONFIGS_TO_CHECK: int | None = None  # None = проверять все уникальные конфиги
 TEST_URL = "http://www.gstatic.com/generate_204"
-MAX_DEBUG_ERRORS = 10
+MAX_DEBUG_ERRORS = 12
 
 SUPPORTED_SCHEMES = ("vless://", "vmess://", "trojan://", "ss://")
 HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
+UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+SUPPORTED_SS_METHODS = {
+    "aes-128-gcm",
+    "aes-256-gcm",
+    "chacha20-ietf-poly1305",
+    "xchacha20-ietf-poly1305",
+    "2022-blake3-aes-128-gcm",
+    "2022-blake3-aes-256-gcm",
+    "2022-blake3-chacha20-poly1305",
+}
 
 port_queue = Queue()
 for p in range(30800, 30800 + NUM_WORKERS):
@@ -37,6 +49,8 @@ geo_reader = geoip2.database.Reader(MMDB_PATH) if os.path.exists(MMDB_PATH) else
 
 debug_lock = threading.Lock()
 debug_errors_printed = 0
+stats_lock = threading.Lock()
+stats = {"built": 0, "valid_json": 0, "alive": 0}
 
 
 def log_debug_error(msg: str):
@@ -45,6 +59,11 @@ def log_debug_error(msg: str):
         if debug_errors_printed < MAX_DEBUG_ERRORS:
             print(f"[DEBUG] {msg}")
             debug_errors_printed += 1
+
+
+def inc_stat(key: str):
+    with stats_lock:
+        stats[key] += 1
 
 
 def decode_base64_safe(data: str) -> str:
@@ -85,7 +104,7 @@ def fetch_sources() -> list[tuple[str, str]]:
     for url in urls:
         src_name = source_name_from_url(url)
         try:
-            resp = requests.get(url, timeout=15, headers={"User-Agent": "subcollector/2.3"})
+            resp = requests.get(url, timeout=15, headers={"User-Agent": "subcollector/2.4"})
             if resp.status_code != 200 or not resp.text.strip():
                 print(f"[SKIP] {src_name}: HTTP {resp.status_code}")
                 continue
@@ -184,7 +203,7 @@ def build_xray_outbound(link: str) -> tuple[dict | None, str]:
             host = str(data.get("add", "")).strip()
             port = int(data.get("port", 0))
             uuid = str(data.get("id", "")).strip()
-            if not host or not (1 <= port <= 65535) or not uuid:
+            if not host or not (1 <= port <= 65535) or not UUID_RE.match(uuid):
                 return None, ""
 
             security = str(data.get("scy") or "auto").strip()
@@ -229,13 +248,20 @@ def build_xray_outbound(link: str) -> tuple[dict | None, str]:
 
         if link.startswith("vless://"):
             uuid = unquote(parsed.username or "").strip()
-            if not uuid:
+            if not UUID_RE.match(uuid):
                 return None, ""
 
-            enc = get_p("encryption", "none") or "none"
+            sec = get_p("security", "none").lower()
+            if sec not in ("none", "tls", "reality"):
+                return None, ""
+
+            enc = get_p("encryption", "none").lower() or "none"
+            if enc != "none":
+                enc = "none"
+
             user: dict = {"id": uuid, "encryption": enc}
             flow = get_p("flow")
-            if flow and flow.lower() != "none":
+            if flow and flow.lower() != "none" and sec != "none":
                 user["flow"] = flow
 
             out = {
@@ -245,7 +271,6 @@ def build_xray_outbound(link: str) -> tuple[dict | None, str]:
             }
 
             net = get_p("type", "tcp")
-            sec = get_p("security", "none").lower()
             sni = get_p("sni") or host
             path = unquote(get_p("path", "/"))
             host_hdr = get_p("host")
@@ -322,9 +347,15 @@ def build_xray_outbound(link: str) -> tuple[dict | None, str]:
                 method, password = creds.split(":", 1)
                 ss_host, ss_port = server_part.rsplit(":", 1)
 
+            method = method.strip().lower()
             ss_host = ss_host.strip("[]")
             ss_port_int = int(ss_port)
-            if not method or not password or not ss_host or not (1 <= ss_port_int <= 65535):
+            if (
+                method not in SUPPORTED_SS_METHODS
+                or not password
+                or not ss_host
+                or not (1 <= ss_port_int <= 65535)
+            ):
                 return None, ""
 
             out = {
@@ -359,10 +390,8 @@ def rename_config(link: str, label: str) -> str:
 
 def _extract_xray_error(output: str) -> str:
     lines = [ln.strip() for ln in output.splitlines() if ln.strip()]
-    for ln in reversed(lines):
-        if any(k in ln.lower() for k in ("failed", "error", "invalid", "unable", "cannot")):
-            return ln[:200]
-    return (lines[-1] if lines else "unknown error")[:200]
+    tail = " | ".join(lines[-3:]) if lines else "unknown error"
+    return tail[-260:]
 
 
 def test_config(item: tuple[str, str]) -> tuple[str, int, str] | None:
@@ -370,6 +399,7 @@ def test_config(item: tuple[str, str]) -> tuple[str, int, str] | None:
     outbound, host = build_xray_outbound(link)
     if not outbound:
         return None
+    inc_stat("built")
 
     port = port_queue.get()
     config = {
@@ -395,6 +425,7 @@ def test_config(item: tuple[str, str]) -> tuple[str, int, str] | None:
             err_msg = _extract_xray_error((chk.stderr or "") + "\n" + (chk.stdout or ""))
             log_debug_error(f"invalid config ({src_name}): {err_msg}")
             return None
+        inc_stat("valid_json")
 
         proc = subprocess.Popen(
             [XRAY_BIN, "run", "-c", tmp_path],
@@ -402,7 +433,7 @@ def test_config(item: tuple[str, str]) -> tuple[str, int, str] | None:
             stderr=subprocess.PIPE,
             text=True,
         )
-        time.sleep(0.7)
+        time.sleep(0.6)
 
         if proc.poll() is not None:
             err = _extract_xray_error(proc.stderr.read() or "")
@@ -417,6 +448,7 @@ def test_config(item: tuple[str, str]) -> tuple[str, int, str] | None:
         if resp.status_code in (200, 204):
             country = detect_country(host)
             label = f"{country} | {src_name} | {ping_ms}ms"
+            inc_stat("alive")
             return (rename_config(link, label), ping_ms, label)
     except Exception as e:
         log_debug_error(f"req err ({src_name}): {type(e).__name__}")
@@ -459,8 +491,13 @@ def main():
                 alive.append((ping_ms, renamed_link))
                 print(f"[ALIVE] {label}")
 
+    print(
+        f"\nСтатистика: собрано={stats['built']}, "
+        f"валидных_json={stats['valid_json']}, живых={stats['alive']}"
+    )
+
     if not alive:
-        print("\n[WARN] Живых конфигов не найдено — старые файлы output/ не перезаписаны.")
+        print("[WARN] Живых конфигов не найдено — старые файлы output/ не перезаписаны.")
         if geo_reader:
             geo_reader.close()
         return
@@ -477,7 +514,7 @@ def main():
     if geo_reader:
         geo_reader.close()
 
-    print(f"\nГотово. Рабочих конфигов: {len(alive)}")
+    print(f"Готово. Рабочих конфигов: {len(alive)}")
 
 
 if __name__ == "__main__":
