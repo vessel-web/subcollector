@@ -2,6 +2,7 @@ import base64
 import json
 import os
 import random
+import re
 import socket
 import subprocess
 import tempfile
@@ -19,12 +20,14 @@ OUTPUT_DIR = "output"
 XRAY_BIN = "xray"
 MMDB_PATH = "Country.mmdb"
 NUM_WORKERS = 5
-TIMEOUT_SEC = 10
-MAX_CONFIGS_TO_CHECK = 300
+TIMEOUT_SEC = 6
+MAX_CONFIGS_TO_CHECK: int | None = None  # None = проверять все уникальные конфиги
 TEST_URL = "http://www.gstatic.com/generate_204"
-MAX_DEBUG_ERRORS = 5
+MAX_DEBUG_ERRORS = 10
 
 SUPPORTED_SCHEMES = ("vless://", "vmess://", "trojan://", "ss://")
+HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
+
 port_queue = Queue()
 for p in range(30800, 30800 + NUM_WORKERS):
     port_queue.put(p)
@@ -82,7 +85,7 @@ def fetch_sources() -> list[tuple[str, str]]:
     for url in urls:
         src_name = source_name_from_url(url)
         try:
-            resp = requests.get(url, timeout=12, headers={"User-Agent": "subcollector/2.2"})
+            resp = requests.get(url, timeout=15, headers={"User-Agent": "subcollector/2.3"})
             if resp.status_code != 200 or not resp.text.strip():
                 print(f"[SKIP] {src_name}: HTTP {resp.status_code}")
                 continue
@@ -160,6 +163,15 @@ def _apply_transport(stream: dict, net: str, path: str, host: str, service_name:
         stream["xhttpSettings"] = xh
     else:
         stream["network"] = "tcp"
+
+
+def _normalize_short_id(sid: str) -> str | None:
+    sid = (sid or "").strip()
+    if not sid:
+        return None
+    if len(sid) > 16 or len(sid) % 2 != 0 or not HEX_RE.match(sid):
+        return None
+    return sid.lower()
 
 
 def build_xray_outbound(link: str) -> tuple[dict | None, str]:
@@ -246,7 +258,6 @@ def build_xray_outbound(link: str) -> tuple[dict | None, str]:
                 pbk = get_p("pbk")
                 if not pbk:
                     return None, ""
-                sid = get_p("sid")
                 fp = get_p("fp", "chrome") or "chrome"
                 spx = unquote(get_p("spx", "/")) or "/"
                 reality_settings: dict = {
@@ -255,6 +266,7 @@ def build_xray_outbound(link: str) -> tuple[dict | None, str]:
                     "publicKey": pbk,
                     "spiderX": spx,
                 }
+                sid = _normalize_short_id(get_p("sid"))
                 if sid:
                     reality_settings["shortId"] = sid
                 stream["security"] = "reality"
@@ -345,6 +357,14 @@ def rename_config(link: str, label: str) -> str:
     return f"{link}#{quote(label)}"
 
 
+def _extract_xray_error(output: str) -> str:
+    lines = [ln.strip() for ln in output.splitlines() if ln.strip()]
+    for ln in reversed(lines):
+        if any(k in ln.lower() for k in ("failed", "error", "invalid", "unable", "cannot")):
+            return ln[:200]
+    return (lines[-1] if lines else "unknown error")[:200]
+
+
 def test_config(item: tuple[str, str]) -> tuple[str, int, str] | None:
     link, src_name = item
     outbound, host = build_xray_outbound(link)
@@ -365,7 +385,6 @@ def test_config(item: tuple[str, str]) -> tuple[str, int, str] | None:
             json.dump(config, tf)
             tmp_path = tf.name
 
-        # Быстрая проверка валидности конфига до поднятия прокси
         chk = subprocess.run(
             [XRAY_BIN, "run", "-test", "-c", tmp_path],
             capture_output=True,
@@ -373,8 +392,8 @@ def test_config(item: tuple[str, str]) -> tuple[str, int, str] | None:
             timeout=5,
         )
         if chk.returncode != 0:
-            err_lines = [ln.strip() for ln in (chk.stderr or chk.stdout).splitlines() if ln.strip()]
-            log_debug_error(f"invalid config ({src_name}): {' | '.join(err_lines[-2:])[:180]}")
+            err_msg = _extract_xray_error((chk.stderr or "") + "\n" + (chk.stdout or ""))
+            log_debug_error(f"invalid config ({src_name}): {err_msg}")
             return None
 
         proc = subprocess.Popen(
@@ -383,11 +402,11 @@ def test_config(item: tuple[str, str]) -> tuple[str, int, str] | None:
             stderr=subprocess.PIPE,
             text=True,
         )
-        time.sleep(0.8)
+        time.sleep(0.7)
 
         if proc.poll() is not None:
-            err = (proc.stderr.read() or "").strip().splitlines()
-            log_debug_error(f"xray exit ({src_name}): {(err[-1] if err else proc.returncode)}")
+            err = _extract_xray_error(proc.stderr.read() or "")
+            log_debug_error(f"xray exit ({src_name}): {err}")
             return None
 
         proxies = {"http": f"http://127.0.0.1:{port}", "https": f"http://127.0.0.1:{port}"}
@@ -424,9 +443,11 @@ def main():
     print(f"\nУникальных конфигов: {len(configs)}")
 
     random.shuffle(configs)
-    if len(configs) > MAX_CONFIGS_TO_CHECK:
+    if MAX_CONFIGS_TO_CHECK is not None and len(configs) > MAX_CONFIGS_TO_CHECK:
         configs = configs[:MAX_CONFIGS_TO_CHECK]
         print(f"Случайно выбрано для проверки: {MAX_CONFIGS_TO_CHECK}")
+    else:
+        print(f"Проверяем все конфиги: {len(configs)}")
 
     alive = []
     with ThreadPoolExecutor(max_workers=NUM_WORKERS) as pool:
