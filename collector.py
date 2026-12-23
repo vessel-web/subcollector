@@ -1,32 +1,33 @@
 import base64
 import json
 import os
-import re
 import subprocess
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from queue import Queue
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import requests
 
 SOURCES_FILE = "freesources.txt"
 OUTPUT_DIR = "output"
-SINGBOX_BIN = "sing-box"
+XRAY_BIN = "xray"
 NUM_WORKERS = 5
-TIMEOUT_SEC = 5
-MAX_CONFIGS_TO_CHECK = 300  # Ограничение, чтобы не упереться в лимиты GitHub Actions
+TIMEOUT_SEC = 6
+MAX_CONFIGS_TO_CHECK = 300
 TEST_URL = "http://www.gstatic.com/generate_204"
 
 SUPPORTED_SCHEMES = ("vless://", "vmess://", "trojan://", "ss://")
 port_queue = Queue()
-for p in range(20800, 20800 + NUM_WORKERS):
+for p in range(30800, 30800 + NUM_WORKERS):
     port_queue.put(p)
+
+geo_cache: dict[str, str] = {}
 
 
 def decode_base64_safe(data: str) -> str:
-    data = data.strip()
+    data = data.strip().replace("-", "+").replace("_", "/")
     padding = len(data) % 4
     if padding:
         data += "=" * (4 - padding)
@@ -36,7 +37,25 @@ def decode_base64_safe(data: str) -> str:
         return ""
 
 
-def fetch_sources() -> list[str]:
+def source_name_from_url(url: str) -> str:
+    """Вычисляет имя репозитория/подписки из URL источника."""
+    parsed = urlparse(url)
+    parts = [p for p in parsed.path.split("/") if p]
+    host = parsed.netloc.lower()
+
+    if "githubusercontent.com" in host and len(parts) >= 2:
+        owner, repo = parts[0], parts[1]
+        return f"{owner}-{repo}"
+    if "github.com" in host and len(parts) >= 2:
+        owner, repo = parts[0], parts[1].removesuffix(".git")
+        return f"{owner}-{repo}"
+
+    tail = parts[-1].rsplit(".", 1)[0] if parts else "sub"
+    clean_host = host.replace("www.", "").split(".")[0] or "source"
+    return f"{clean_host}-{tail}"[:40]
+
+
+def fetch_sources() -> list[tuple[str, str]]:
     if not os.path.exists(SOURCES_FILE):
         print(f"Файл {SOURCES_FILE} не найден.")
         return []
@@ -44,16 +63,16 @@ def fetch_sources() -> list[str]:
     with open(SOURCES_FILE, "r", encoding="utf-8") as f:
         urls = [line.strip() for line in f if line.strip() and not line.startswith("#")]
 
-    configs = set()
+    unique_configs: dict[str, str] = {}
     for url in urls:
+        src_name = source_name_from_url(url)
         try:
-            resp = requests.get(url, timeout=10, headers={"User-Agent": "subcollector/1.0"})
+            resp = requests.get(url, timeout=12, headers={"User-Agent": "subcollector/2.0"})
             if resp.status_code != 200 or not resp.text.strip():
-                print(f"[SKIP] Нерабочий источник: {url} (HTTP {resp.status_code})")
+                print(f"[SKIP] {src_name}: HTTP {resp.status_code}")
                 continue
 
             text = resp.text.strip()
-            # Если ответ похож на Base64 — декодируем
             if "://" not in text[:200]:
                 decoded = decode_base64_safe(text)
                 if "://" in decoded:
@@ -63,106 +82,192 @@ def fetch_sources() -> list[str]:
             for line in text.splitlines():
                 line = line.strip()
                 if line.startswith(SUPPORTED_SCHEMES):
-                    configs.add(line)
+                    base_link = line.split("#", 1)[0]
+                    unique_configs.setdefault(base_link, src_name)
                     found += 1
-            print(f"[OK] {url} -> найдено {found} конфигов")
+            print(f"[OK] {src_name}: +{found} конфигов")
         except Exception as e:
-            print(f"[FAIL] {url} -> {e}")
+            print(f"[FAIL] {src_name}: {e}")
 
-    return list(configs)
+    return list(unique_configs.items())
 
 
-def build_outbound(link: str) -> dict | None:
-    """Конвертирует популярные URI-схемы в outbound-объект для sing-box."""
+def build_xray_outbound(link: str) -> tuple[dict | None, str]:
+    """Возвращает (outbound_xray, server_host) или (None, '')."""
     try:
         if link.startswith("vmess://"):
-            raw = decode_base64_safe(link[8:])
-            data = json.loads(raw)
+            data = json.loads(decode_base64_safe(link[8:]))
+            host = str(data["add"])
             out = {
-                "type": "vmess",
                 "tag": "proxy",
-                "server": data["add"],
-                "server_port": int(data["port"]),
-                "uuid": data["id"],
-                "security": data.get("scy", "auto"),
-                "alter_id": int(data.get("aid", 0)),
+                "protocol": "vmess",
+                "settings": {
+                    "vnext": [{
+                        "address": host,
+                        "port": int(data["port"]),
+                        "users": [{
+                            "id": data["id"],
+                            "alterId": int(data.get("aid", 0)),
+                            "security": data.get("scy", "auto"),
+                        }],
+                    }]
+                },
             }
+            stream = {"network": data.get("net", "tcp")}
             if data.get("tls") == "tls":
-                out["tls"] = {"enabled": True, "server_name": data.get("sni") or data.get("host") or data["add"], "insecure": True}
+                stream["security"] = "tls"
+                stream["tlsSettings"] = {
+                    "serverName": data.get("sni") or data.get("host") or host,
+                    "allowInsecure": True,
+                }
             if data.get("net") == "ws":
-                out["transport"] = {"type": "ws", "path": data.get("path", "/"), "headers": {"Host": data.get("host", "")}}
-            return out
+                stream["wsSettings"] = {
+                    "path": data.get("path", "/"),
+                    "headers": {"Host": data.get("host", "")},
+                }
+            out["streamSettings"] = stream
+            return out, host
 
         parsed = urlparse(link)
         params = parse_qs(parsed.query)
         get_p = lambda k, d="": params.get(k, [d])[0]
+        host = parsed.hostname or ""
+        port = parsed.port
 
         if link.startswith("vless://"):
-            out = {
-                "type": "vless",
-                "tag": "proxy",
-                "server": parsed.hostname,
-                "server_port": parsed.port,
-                "uuid": unquote(parsed.username or ""),
+            user = {
+                "id": unquote(parsed.username or ""),
+                "encryption": get_p("encryption", "none"),
             }
-            if get_p("security") in ("tls", "reality"):
-                tls = {"enabled": True, "server_name": get_p("sni") or parsed.hostname, "insecure": True}
-                if get_p("security") == "reality":
-                    tls["reality"] = {"enabled": True, "public_key": get_p("pbk"), "short_id": get_p("sid")}
-                    tls["utls"] = {"enabled": True, "fingerprint": get_p("fp", "chrome")}
-                out["tls"] = tls
-            if get_p("type") == "ws":
-                out["transport"] = {"type": "ws", "path": unquote(get_p("path", "/")), "headers": {"Host": get_p("host", "")}}
-            elif get_p("type") == "grpc":
-                out["transport"] = {"type": "grpc", "service_name": get_p("serviceName", "")}
-            return out
+            flow = get_p("flow")
+            if flow:
+                user["flow"] = flow
+
+            out = {
+                "tag": "proxy",
+                "protocol": "vless",
+                "settings": {"vnext": [{"address": host, "port": port, "users": [user]}]},
+            }
+            net = get_p("type", "tcp")
+            sec = get_p("security", "none")
+            stream = {"network": net, "security": sec if sec in ("tls", "reality") else "none"}
+
+            if sec == "tls":
+                stream["tlsSettings"] = {
+                    "serverName": get_p("sni") or host,
+                    "allowInsecure": True,
+                }
+            elif sec == "reality":
+                stream["realitySettings"] = {
+                    "serverName": get_p("sni") or host,
+                    "fingerprint": get_p("fp", "chrome"),
+                    "publicKey": get_p("pbk"),
+                    "shortId": get_p("sid"),
+                    "spiderX": get_p("spx", "/"),
+                }
+            if net == "ws":
+                stream["wsSettings"] = {
+                    "path": unquote(get_p("path", "/")),
+                    "headers": {"Host": get_p("host", "")},
+                }
+            elif net == "grpc":
+                stream["grpcSettings"] = {"serviceName": get_p("serviceName", "")}
+            out["streamSettings"] = stream
+            return out, host
 
         if link.startswith("trojan://"):
             out = {
-                "type": "trojan",
                 "tag": "proxy",
-                "server": parsed.hostname,
-                "server_port": parsed.port,
-                "password": unquote(parsed.username or ""),
-                "tls": {"enabled": True, "server_name": get_p("sni") or parsed.hostname, "insecure": True},
+                "protocol": "trojan",
+                "settings": {
+                    "servers": [{
+                        "address": host,
+                        "port": port,
+                        "password": unquote(parsed.username or ""),
+                    }]
+                },
+                "streamSettings": {
+                    "network": get_p("type", "tcp"),
+                    "security": "tls",
+                    "tlsSettings": {
+                        "serverName": get_p("sni") or host,
+                        "allowInsecure": True,
+                    },
+                },
             }
-            if get_p("type") == "ws":
-                out["transport"] = {"type": "ws", "path": unquote(get_p("path", "/")), "headers": {"Host": get_p("host", "")}}
-            return out
+            return out, host
 
         if link.startswith("ss://"):
             if "@" in parsed.netloc:
                 userinfo, server_part = parsed.netloc.rsplit("@", 1)
                 decoded_user = decode_base64_safe(userinfo) if ":" not in userinfo else unquote(userinfo)
                 method, password = decoded_user.split(":", 1)
-                host, port = server_part.rsplit(":", 1)
+                ss_host, ss_port = server_part.rsplit(":", 1)
             else:
                 decoded = decode_base64_safe(parsed.netloc)
                 creds, server_part = decoded.rsplit("@", 1)
                 method, password = creds.split(":", 1)
-                host, port = server_part.rsplit(":", 1)
-            return {
-                "type": "shadowsocks",
+                ss_host, ss_port = server_part.rsplit(":", 1)
+            ss_host = ss_host.strip("[]")
+            out = {
                 "tag": "proxy",
-                "server": host.strip("[]"),
-                "server_port": int(port),
-                "method": method,
-                "password": password,
+                "protocol": "shadowsocks",
+                "settings": {
+                    "servers": [{
+                        "address": ss_host,
+                        "port": int(ss_port),
+                        "method": method,
+                        "password": password,
+                    }]
+                },
             }
+            return out, ss_host
     except Exception:
-        return None
-    return None
+        return None, ""
+    return None, ""
 
 
-def test_config(link: str) -> tuple[str, int] | None:
-    outbound = build_outbound(link)
+def detect_country(proxies: dict, fallback_host: str) -> str:
+    key = fallback_host or "unknown"
+    if key in geo_cache:
+        return geo_cache[key]
+
+    country = "XX"
+    try:
+        r = requests.get("http://ip-api.com/json/?fields=countryCode", proxies=proxies, timeout=4)
+        if r.status_code == 200:
+            code = r.json().get("countryCode")
+            if code:
+                country = str(code).upper()
+    except Exception:
+        pass
+
+    geo_cache[key] = country
+    return country
+
+
+def rename_config(link: str, label: str) -> str:
+    if link.startswith("vmess://"):
+        try:
+            data = json.loads(decode_base64_safe(link[8:]))
+            data["ps"] = label
+            encoded = base64.b64encode(json.dumps(data, ensure_ascii=False).encode("utf-8")).decode("utf-8")
+            return "vmess://" + encoded
+        except Exception:
+            pass
+    return f"{link}#{quote(label)}"
+
+
+def test_config(item: tuple[str, str]) -> tuple[str, int, str] | None:
+    link, src_name = item
+    outbound, host = build_xray_outbound(link)
     if not outbound:
         return None
 
     port = port_queue.get()
     config = {
-        "log": {"level": "error"},
-        "inbounds": [{"type": "http", "tag": "http-in", "listen": "127.0.0.1", "listen_port": port}],
+        "log": {"loglevel": "none"},
+        "inbounds": [{"port": port, "listen": "127.0.0.1", "protocol": "http"}],
         "outbounds": [outbound],
     }
 
@@ -174,19 +279,21 @@ def test_config(link: str) -> tuple[str, int] | None:
             tmp_path = tf.name
 
         proc = subprocess.Popen(
-            [SINGBOX_BIN, "run", "-c", tmp_path],
+            [XRAY_BIN, "run", "-c", tmp_path],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        time.sleep(0.35)  # Короткая пауза на старт ядра
+        time.sleep(0.4)
 
         proxies = {"http": f"http://127.0.0.1:{port}", "https": f"http://127.0.0.1:{port}"}
         t0 = time.monotonic()
-        r = requests.get(TEST_URL, proxies=proxies, timeout=TIMEOUT_SEC)
-        latency_ms = int((time.monotonic() - t0) * 1000)
+        resp = requests.get(TEST_URL, proxies=proxies, timeout=TIMEOUT_SEC)
+        ping_ms = int((time.monotonic() - t0) * 1000)
 
-        if r.status_code in (200, 204):
-            return (link, latency_ms)
+        if resp.status_code in (200, 204):
+            country = detect_country(proxies, host)
+            label = f"{country} | {src_name} | {ping_ms}ms"
+            return (rename_config(link, label), ping_ms, label)
     except Exception:
         return None
     finally:
@@ -205,33 +312,32 @@ def test_config(link: str) -> tuple[str, int] | None:
 def main():
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     configs = fetch_sources()
-    print(f"\nВсего уникальных конфигов: {len(configs)}")
+    print(f"\nУникальных конфигов: {len(configs)}")
 
     if len(configs) > MAX_CONFIGS_TO_CHECK:
         configs = configs[:MAX_CONFIGS_TO_CHECK]
-        print(f"Ограничено для проверки: {MAX_CONFIGS_TO_CHECK}")
+        print(f"Ограничено до {MAX_CONFIGS_TO_CHECK} проверок за запуск.")
 
-    working = []
-    with ThreadPoolExecutor(max_workers=NUM_WORKERS) as executor:
-        futures = {executor.submit(test_config, cfg): cfg for cfg in configs}
-        for future in as_completed(futures):
-            res = future.result()
+    alive = []
+    with ThreadPoolExecutor(max_workers=NUM_WORKERS) as pool:
+        futures = [pool.submit(test_config, cfg) for cfg in configs]
+        for fut in as_completed(futures):
+            res = fut.result()
             if res:
-                link, ping = res
-                working.append((ping, link))
-                print(f"[ALIVE] {ping} ms | {link[:45]}...")
+                renamed_link, ping_ms, label = res
+                alive.append((ping_ms, renamed_link))
+                print(f"[ALIVE] {label}")
 
-    working.sort(key=lambda x: x[0])
-    plain_text = "\n".join(link for _, link in working)
-    b64_text = base64.b64encode(plain_text.encode("utf-8")).decode("utf-8")
+    alive.sort(key=lambda x: x[0])
+    plain = "\n".join(link for _, link in alive)
+    b64 = base64.b64encode(plain.encode("utf-8")).decode("utf-8")
 
     with open(os.path.join(OUTPUT_DIR, "sub.txt"), "w", encoding="utf-8") as f:
-        f.write(plain_text)
-
+        f.write(plain)
     with open(os.path.join(OUTPUT_DIR, "sub_base64.txt"), "w", encoding="utf-8") as f:
-        f.write(b64_text)
+        f.write(b64)
 
-    print(f"\nГотово! Рабочих конфигов: {len(working)}")
+    print(f"\nГотово. Рабочих конфигов: {len(alive)}")
 
 
 if __name__ == "__main__":
