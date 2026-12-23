@@ -104,7 +104,7 @@ def fetch_sources() -> list[tuple[str, str]]:
     for url in urls:
         src_name = source_name_from_url(url)
         try:
-            resp = requests.get(url, timeout=15, headers={"User-Agent": "subcollector/2.4"})
+            resp = requests.get(url, timeout=15, headers={"User-Agent": "subcollector/2.5"})
             if resp.status_code != 200 or not resp.text.strip():
                 print(f"[SKIP] {src_name}: HTTP {resp.status_code}")
                 continue
@@ -211,15 +211,11 @@ def build_xray_outbound(link: str) -> tuple[dict | None, str]:
                 "tag": "proxy",
                 "protocol": "vmess",
                 "settings": {
-                    "vnext": [{
-                        "address": host,
-                        "port": port,
-                        "users": [{
-                            "id": uuid,
-                            "alterId": int(data.get("aid", 0) or 0),
-                            "security": security,
-                        }],
-                    }]
+                    "address": host,
+                    "port": port,
+                    "id": uuid,
+                    "alterId": int(data.get("aid", 0) or 0),
+                    "security": security,
                 },
             }
             stream: dict = {}
@@ -231,7 +227,7 @@ def build_xray_outbound(link: str) -> tuple[dict | None, str]:
             _apply_transport(stream, net, path, host_hdr, path)
             if str(data.get("tls") or "").lower() == "tls":
                 stream["security"] = "tls"
-                stream["tlsSettings"] = {"serverName": sni, "allowInsecure": True}
+                stream["tlsSettings"] = {"serverName": sni}
             else:
                 stream["security"] = "none"
             out["streamSettings"] = stream
@@ -255,19 +251,20 @@ def build_xray_outbound(link: str) -> tuple[dict | None, str]:
             if sec not in ("none", "tls", "reality"):
                 return None, ""
 
-            enc = get_p("encryption", "none").lower() or "none"
-            if enc != "none":
-                enc = "none"
-
-            user: dict = {"id": uuid, "encryption": enc}
+            settings: dict = {
+                "address": host,
+                "port": int(port),
+                "id": uuid,
+                "encryption": "none",
+            }
             flow = get_p("flow")
             if flow and flow.lower() != "none" and sec != "none":
-                user["flow"] = flow
+                settings["flow"] = flow
 
             out = {
                 "tag": "proxy",
                 "protocol": "vless",
-                "settings": {"vnext": [{"address": host, "port": int(port), "users": [user]}]},
+                "settings": settings,
             }
 
             net = get_p("type", "tcp")
@@ -298,7 +295,7 @@ def build_xray_outbound(link: str) -> tuple[dict | None, str]:
                 stream["realitySettings"] = reality_settings
             elif sec == "tls":
                 stream["security"] = "tls"
-                stream["tlsSettings"] = {"serverName": sni, "allowInsecure": True}
+                stream["tlsSettings"] = {"serverName": sni}
             else:
                 stream["security"] = "none"
 
@@ -316,13 +313,17 @@ def build_xray_outbound(link: str) -> tuple[dict | None, str]:
             host_hdr = get_p("host")
             service_name = get_p("serviceName")
 
-            stream = {"security": "tls", "tlsSettings": {"serverName": sni, "allowInsecure": True}}
+            stream = {"security": "tls", "tlsSettings": {"serverName": sni}}
             _apply_transport(stream, net, path, host_hdr, service_name)
 
             out = {
                 "tag": "proxy",
                 "protocol": "trojan",
-                "settings": {"servers": [{"address": host, "port": int(port), "password": password}]},
+                "settings": {
+                    "address": host,
+                    "port": int(port),
+                    "password": password,
+                },
                 "streamSettings": stream,
             }
             return out, host
@@ -362,12 +363,10 @@ def build_xray_outbound(link: str) -> tuple[dict | None, str]:
                 "tag": "proxy",
                 "protocol": "shadowsocks",
                 "settings": {
-                    "servers": [{
-                        "address": ss_host,
-                        "port": ss_port_int,
-                        "method": method,
-                        "password": password,
-                    }]
+                    "address": ss_host,
+                    "port": ss_port_int,
+                    "method": method,
+                    "password": password,
                 },
             }
             return out, ss_host
