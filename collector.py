@@ -22,7 +22,7 @@ NUM_WORKERS = 5
 TIMEOUT_SEC = 10
 MAX_CONFIGS_TO_CHECK = 300
 TEST_URL = "http://www.gstatic.com/generate_204"
-MAX_DEBUG_ERRORS = 10
+MAX_DEBUG_ERRORS = 5
 
 SUPPORTED_SCHEMES = ("vless://", "vmess://", "trojan://", "ss://")
 port_queue = Queue()
@@ -56,7 +56,6 @@ def decode_base64_safe(data: str) -> str:
 
 
 def source_name_from_url(url: str) -> str:
-    """Вычисляет имя репозитория/подписки из URL источника."""
     parsed = urlparse(url)
     parts = [p for p in parsed.path.split("/") if p]
     host = parsed.netloc.lower()
@@ -83,7 +82,7 @@ def fetch_sources() -> list[tuple[str, str]]:
     for url in urls:
         src_name = source_name_from_url(url)
         try:
-            resp = requests.get(url, timeout=12, headers={"User-Agent": "subcollector/2.1"})
+            resp = requests.get(url, timeout=12, headers={"User-Agent": "subcollector/2.2"})
             if resp.status_code != 200 or not resp.text.strip():
                 print(f"[SKIP] {src_name}: HTTP {resp.status_code}")
                 continue
@@ -141,15 +140,42 @@ def detect_country(server_host: str) -> str:
     return country
 
 
+def _apply_transport(stream: dict, net: str, path: str, host: str, service_name: str):
+    net = (net or "tcp").lower()
+    if net in ("ws", "websocket"):
+        stream["network"] = "ws"
+        ws = {"path": path or "/"}
+        if host:
+            ws["headers"] = {"Host": host}
+        stream["wsSettings"] = ws
+    elif net == "grpc":
+        stream["network"] = "grpc"
+        if service_name:
+            stream["grpcSettings"] = {"serviceName": service_name}
+    elif net in ("xhttp", "splithttp"):
+        stream["network"] = "xhttp"
+        xh = {"path": path or "/"}
+        if host:
+            xh["host"] = host
+        stream["xhttpSettings"] = xh
+    else:
+        stream["network"] = "tcp"
+
+
 def build_xray_outbound(link: str) -> tuple[dict | None, str]:
     try:
         if link.startswith("vmess://"):
-            data = json.loads(decode_base64_safe(link[8:]))
+            raw = decode_base64_safe(link[8:])
+            if not raw:
+                return None, ""
+            data = json.loads(raw)
             host = str(data.get("add", "")).strip()
             port = int(data.get("port", 0))
-            if not host or not port:
+            uuid = str(data.get("id", "")).strip()
+            if not host or not (1 <= port <= 65535) or not uuid:
                 return None, ""
 
+            security = str(data.get("scy") or "auto").strip()
             out = {
                 "tag": "proxy",
                 "protocol": "vmess",
@@ -158,133 +184,144 @@ def build_xray_outbound(link: str) -> tuple[dict | None, str]:
                         "address": host,
                         "port": port,
                         "users": [{
-                            "id": data["id"],
-                            "alterId": int(data.get("aid", 0)),
-                            "security": data.get("scy", "auto"),
+                            "id": uuid,
+                            "alterId": int(data.get("aid", 0) or 0),
+                            "security": security,
                         }],
                     }]
                 },
             }
-            stream = {"network": data.get("net", "tcp")}
-            if data.get("tls") == "tls":
+            stream: dict = {}
+            net = str(data.get("net") or "tcp")
+            host_hdr = str(data.get("host") or "").strip()
+            path = str(data.get("path") or "/").strip()
+            sni = str(data.get("sni") or host_hdr or host).strip()
+
+            _apply_transport(stream, net, path, host_hdr, path)
+            if str(data.get("tls") or "").lower() == "tls":
                 stream["security"] = "tls"
-                stream["tlsSettings"] = {
-                    "serverName": data.get("sni") or data.get("host") or host,
-                    "allowInsecure": True,
-                }
-            if data.get("net") == "ws":
-                stream["wsSettings"] = {
-                    "path": data.get("path", "/"),
-                    "headers": {"Host": data.get("host", "")},
-                }
+                stream["tlsSettings"] = {"serverName": sni, "allowInsecure": True}
+            else:
+                stream["security"] = "none"
             out["streamSettings"] = stream
             return out, host
 
+        clean_link = link.split("?", 1)[0]
         parsed = urlparse(link)
         params = parse_qs(parsed.query)
-        get_p = lambda k, d="": params.get(k, [d])[0]
+        get_p = lambda k, d="": (params.get(k, [d])[0] or "").strip()
         host = (parsed.hostname or "").strip()
         port = parsed.port
+        if not host or not port or not (1 <= int(port) <= 65535):
+            return None, ""
 
         if link.startswith("vless://"):
-            if not host or not port:
+            uuid = unquote(parsed.username or "").strip()
+            if not uuid:
                 return None, ""
 
-            user = {
-                "id": unquote(parsed.username or ""),
-                "encryption": get_p("encryption", "none"),
-            }
+            enc = get_p("encryption", "none") or "none"
+            user: dict = {"id": uuid, "encryption": enc}
             flow = get_p("flow")
-            if flow:
+            if flow and flow.lower() != "none":
                 user["flow"] = flow
 
             out = {
                 "tag": "proxy",
                 "protocol": "vless",
-                "settings": {"vnext": [{"address": host, "port": port, "users": [user]}]},
+                "settings": {"vnext": [{"address": host, "port": int(port), "users": [user]}]},
             }
+
             net = get_p("type", "tcp")
-            sec = get_p("security", "none")
+            sec = get_p("security", "none").lower()
+            sni = get_p("sni") or host
+            path = unquote(get_p("path", "/"))
+            host_hdr = get_p("host")
+            service_name = get_p("serviceName")
 
-            # Пропускаем reality без publicKey, чтобы xray не падал
-            if sec == "reality" and not get_p("pbk"):
-                return None, ""
+            stream = {}
+            _apply_transport(stream, net, path, host_hdr, service_name)
 
-            stream = {"network": net, "security": sec if sec in ("tls", "reality") else "none"}
+            if sec == "reality":
+                pbk = get_p("pbk")
+                if not pbk:
+                    return None, ""
+                sid = get_p("sid")
+                fp = get_p("fp", "chrome") or "chrome"
+                spx = unquote(get_p("spx", "/")) or "/"
+                reality_settings: dict = {
+                    "serverName": sni,
+                    "fingerprint": fp,
+                    "publicKey": pbk,
+                    "spiderX": spx,
+                }
+                if sid:
+                    reality_settings["shortId"] = sid
+                stream["security"] = "reality"
+                stream["realitySettings"] = reality_settings
+            elif sec == "tls":
+                stream["security"] = "tls"
+                stream["tlsSettings"] = {"serverName": sni, "allowInsecure": True}
+            else:
+                stream["security"] = "none"
 
-            if sec == "tls":
-                stream["tlsSettings"] = {
-                    "serverName": get_p("sni") or host,
-                    "allowInsecure": True,
-                }
-            elif sec == "reality":
-                stream["realitySettings"] = {
-                    "serverName": get_p("sni") or host,
-                    "fingerprint": get_p("fp", "chrome"),
-                    "publicKey": get_p("pbk"),
-                    "shortId": get_p("sid"),
-                    "spiderX": get_p("spx", "/"),
-                }
-            if net == "ws":
-                stream["wsSettings"] = {
-                    "path": unquote(get_p("path", "/")),
-                    "headers": {"Host": get_p("host", "")},
-                }
-            elif net == "grpc":
-                stream["grpcSettings"] = {"serviceName": get_p("serviceName", "")}
-            elif net in ("xhttp", "splithttp"):
-                stream["network"] = "xhttp"
-                stream["xhttpSettings"] = {
-                    "path": unquote(get_p("path", "/")),
-                    "host": get_p("host", ""),
-                }
             out["streamSettings"] = stream
             return out, host
 
         if link.startswith("trojan://"):
-            if not host or not port:
+            password = unquote(parsed.username or "").strip()
+            if not password:
                 return None, ""
+
+            net = get_p("type", "tcp")
+            sni = get_p("sni") or host
+            path = unquote(get_p("path", "/"))
+            host_hdr = get_p("host")
+            service_name = get_p("serviceName")
+
+            stream = {"security": "tls", "tlsSettings": {"serverName": sni, "allowInsecure": True}}
+            _apply_transport(stream, net, path, host_hdr, service_name)
 
             out = {
                 "tag": "proxy",
                 "protocol": "trojan",
-                "settings": {
-                    "servers": [{
-                        "address": host,
-                        "port": port,
-                        "password": unquote(parsed.username or ""),
-                    }]
-                },
-                "streamSettings": {
-                    "network": get_p("type", "tcp"),
-                    "security": "tls",
-                    "tlsSettings": {
-                        "serverName": get_p("sni") or host,
-                        "allowInsecure": True,
-                    },
-                },
+                "settings": {"servers": [{"address": host, "port": int(port), "password": password}]},
+                "streamSettings": stream,
             }
             return out, host
 
         if link.startswith("ss://"):
-            if "@" in parsed.netloc:
-                userinfo, server_part = parsed.netloc.rsplit("@", 1)
-                decoded_user = decode_base64_safe(userinfo) if ":" not in userinfo else unquote(userinfo)
+            no_query = clean_link[5:]
+            if "@" in no_query:
+                userinfo, server_part = no_query.rsplit("@", 1)
+                if ":" in userinfo:
+                    decoded_user = unquote(userinfo)
+                else:
+                    decoded_user = decode_base64_safe(userinfo)
+                if ":" not in decoded_user:
+                    return None, ""
                 method, password = decoded_user.split(":", 1)
                 ss_host, ss_port = server_part.rsplit(":", 1)
             else:
-                decoded = decode_base64_safe(parsed.netloc)
+                decoded = decode_base64_safe(no_query)
+                if "@" not in decoded:
+                    return None, ""
                 creds, server_part = decoded.rsplit("@", 1)
                 method, password = creds.split(":", 1)
                 ss_host, ss_port = server_part.rsplit(":", 1)
+
             ss_host = ss_host.strip("[]")
+            ss_port_int = int(ss_port)
+            if not method or not password or not ss_host or not (1 <= ss_port_int <= 65535):
+                return None, ""
+
             out = {
                 "tag": "proxy",
                 "protocol": "shadowsocks",
                 "settings": {
                     "servers": [{
                         "address": ss_host,
-                        "port": int(ss_port),
+                        "port": ss_port_int,
                         "method": method,
                         "password": password,
                     }]
@@ -328,18 +365,29 @@ def test_config(item: tuple[str, str]) -> tuple[str, int, str] | None:
             json.dump(config, tf)
             tmp_path = tf.name
 
+        # Быстрая проверка валидности конфига до поднятия прокси
+        chk = subprocess.run(
+            [XRAY_BIN, "run", "-test", "-c", tmp_path],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if chk.returncode != 0:
+            err_lines = [ln.strip() for ln in (chk.stderr or chk.stdout).splitlines() if ln.strip()]
+            log_debug_error(f"invalid config ({src_name}): {' | '.join(err_lines[-2:])[:180]}")
+            return None
+
         proc = subprocess.Popen(
             [XRAY_BIN, "run", "-c", tmp_path],
-            stdout=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             text=True,
         )
         time.sleep(0.8)
 
         if proc.poll() is not None:
-            err = (proc.stderr.read() or proc.stdout.read() or "").strip().splitlines()
-            short_err = err[-1] if err else f"exit code {proc.returncode}"
-            log_debug_error(f"xray упал ({src_name}): {short_err[:120]}")
+            err = (proc.stderr.read() or "").strip().splitlines()
+            log_debug_error(f"xray exit ({src_name}): {(err[-1] if err else proc.returncode)}")
             return None
 
         proxies = {"http": f"http://127.0.0.1:{port}", "https": f"http://127.0.0.1:{port}"}
@@ -352,7 +400,7 @@ def test_config(item: tuple[str, str]) -> tuple[str, int, str] | None:
             label = f"{country} | {src_name} | {ping_ms}ms"
             return (rename_config(link, label), ping_ms, label)
     except Exception as e:
-        log_debug_error(f"прокси ошибка ({src_name}): {type(e).__name__}")
+        log_debug_error(f"req err ({src_name}): {type(e).__name__}")
         return None
     finally:
         if proc:
