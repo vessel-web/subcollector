@@ -1,4 +1,4 @@
-name: Update VPN Subscriptions (Xray)
+name: Update VPN Subscriptions (Xray + GeoIP2)
 
 on:
   schedule:
@@ -30,6 +30,10 @@ jobs:
           sudo mv xray_bin/xray /usr/local/bin/xray
           sudo chmod +x /usr/local/bin/xray
           rm -rf xray.zip xray_bin
+
+      - name: Download GeoLite2-Country.mmdb
+        run: |
+          curl -sLo Country.mmdb "https://github.com/P3TERX/GeoLite.mmdb/raw/download/GeoLite2-Country.mmdb"
 
       - name: Run subcollector
         run: python collector.py
