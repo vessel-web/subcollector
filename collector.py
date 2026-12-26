@@ -104,7 +104,7 @@ def fetch_sources() -> list[tuple[str, str]]:
     for url in urls:
         src_name = source_name_from_url(url)
         try:
-            resp = requests.get(url, timeout=15, headers={"User-Agent": "subcollector/2.5"})
+            resp = requests.get(url, timeout=15, headers={"User-Agent": "subcollector/2.6"})
             if resp.status_code != 200 or not resp.text.strip():
                 print(f"[SKIP] {src_name}: HTTP {resp.status_code}")
                 continue
@@ -501,7 +501,7 @@ def main():
             geo_reader.close()
         return
 
-    alive.sort(key=lambda x: x[0])
+    random.shuffle(alive)
     plain = "\n".join(link for _, link in alive)
     b64 = base64.b64encode(plain.encode("utf-8")).decode("utf-8")
 
